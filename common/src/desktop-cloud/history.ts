@@ -1,5 +1,14 @@
 /** Shared history and attachment contract for the Postgres-backed Cloud service. */
 export type CloudHistoryPage<T> = { items: T[]; nextCursor: string | null }
+/**
+ * A page of a chat search. `items` is this page of history (newest first) narrowed to the chats
+ * that match. `titleMatches`, on the first page only, is the account's chats whose title holds
+ * every word of the search, from all of history: a title is found however old its chat is,
+ * while what was said is read a page at a time. Absent from older servers.
+ */
+export type CloudHistoryChatSearchPage = CloudHistoryPage<CloudHistoryChat> & {
+  titleMatches?: CloudHistoryChat[]
+}
 export type CloudHistoryProject = {
   /** Multiplayer: set when another account shared this project, or a chat in it, with the caller. */
   sharedBy?: CloudHistorySharer | null
@@ -36,15 +45,16 @@ export type CloudHistoryProject = {
    * Which workspace the project belongs to (workspace-mode.ts). Set at creation; absent or null
    * from older servers and for every project created before modes existed, both meaning Code.
    */
-  mode?: import('./workspace-mode').WorkspaceMode | null
+  mode?: import('./workspace-mode').ProjectWorkspaceMode | null
 }
 export type CloudHistoryRun = {
   id: string
   chatId: string
   status: string
   model: string | null
-  /** Claude Code or Codex ran this turn (`./agents`); absent for the Freebuff agent and older servers. */
-  agent?: import('./agents').CloudCliAgent | null
+  /** Claude Code, Codex or (on the user's computer only) Antigravity ran this turn (`./agents`);
+   *  absent for the Freebuff agent and older servers. */
+  agent?: import('./agents').NativeCliAgent | null
   agentMode: 'plan' | 'build'
   effort: string | null
   promptPreview: string
@@ -83,9 +93,19 @@ export type CloudHistoryChat = {
    * Side chats are left out of `listChats`. Absent from older servers.
    */
   sideOf?: string | null
+  /**
+   * The account's one Buffy thread (buffy.ts): Buffy mode's only chat. Left out of `listChats`,
+   * search, pins and archive lists, since Code and Chat mode never show it. Absent from older servers.
+   */
+  buffy?: boolean
   id: string
   projectId: string | null
   title: string
+  /**
+   * On a search's results only: the words around the match, on one line, for a chat found by
+   * what was said in it. Absent for a chat found by its title, and from older servers.
+   */
+  snippet?: string
   archivedAt: string | null
   /** Continue locally (COD-878): when the chat moved to a computer, or null. Absent from older servers. */
   handedBackAt?: string | null
@@ -114,6 +134,19 @@ export type CloudHistoryChat = {
    * holds names it as `holderInstanceId`. Empty when it has none. Absent from older servers.
    */
   instanceId?: string
+  /**
+   * A staged undo (web chat-revert.ts): runs from `runId` on are hidden and the files they changed
+   * were put back. Redo cancels it; the next prompt makes it permanent (`rollbackChat`). Absent from
+   * older servers.
+   */
+  revert?: CloudChatRevert | null
+}
+export type CloudChatRevert = {
+  runId: string
+  /** The files the undo put back. */
+  files: string[]
+  /** Reverted runs whose file changes could not be put back (no snapshot). */
+  unrestored: number
 }
 /**
  * Each settled run raises `revision`; opening the chat on any device acknowledges through it.
@@ -148,12 +181,14 @@ export type CloudHistoryChatUpdate = {
   archived?: boolean
 }
 /**
- * Fork a chat on the computer it runs on: a new chat with its transcript, attachments and agent
- * session, holding no Freebuff session of its own until it is sent to. `chatId` is the new chat's
+ * Fork a chat: a new chat with its transcript and attachments, holding no Freebuff session
+ * of its own until it is sent to. `chatId` is the new chat's
  * id, minted by the client and reused on a retry so the fork is created once.
  */
 export type CloudHistoryChatFork = {
   chatId: string
+  /** A finished Freebuff response to include as the last turn in a hosted fork. */
+  runId?: string
   /** As a side chat's (`CloudHistorySideChat.cutAtTurn`): a running chat of one of these harnesses
    *  forks from its last finished turn now. Absent or without the chat's harness: it waits. */
   cutAtTurn?: SideChatCutHarness[]
@@ -185,14 +220,16 @@ export type CloudHistorySharer = {
   agents?: { claudeCode: boolean; codex: boolean }
 }
 /**
- * Open a side chat beside a chat on the computer it runs on: a fork, read-only and hidden from
- * chat lists, made from the chat's last saved turn even while a turn runs. Deleting it (or its
- * parent) discards it. `chatId` is minted by the client and reused on a retry.
+ * Open a side chat beside a chat: a fork, read-only and hidden from chat lists, made from a
+ * settled response even while another turn runs. Closing it or deleting its parent discards it.
+ * `chatId` is minted by the client and reused on a retry.
  */
 /** A harness whose running turn's session a side chat can be cut back from (history-store.ts `sideChatCut`). */
 export type SideChatCutHarness = 'claude-code' | 'codex'
 export type CloudHistorySideChat = {
   chatId: string
+  /** A finished Freebuff response to include as the last source turn in a hosted side chat. */
+  runId?: string
   /** The harnesses this Desktop can cut a running turn's session for at a finished turn (Claude Code:
    *  `claudeRollback`; Codex: `codexForkBeforeTurn`), so a side chat of a chat running one opens
    *  now. Absent or without the chat's harness: it waits for the turn to finish. */
@@ -305,9 +342,12 @@ export function createCloudHistoryClient(
     if (page.cursor != null) query.set('cursor', page.cursor)
     if (page.limit !== undefined) query.set('limit', String(page.limit))
     if (projectId !== undefined) query.set('projectId', projectId)
+    // Not `query.size` (Chrome 113, Safari 17): older browsers read it as undefined and sent
+    // no cursor, so a turn past its first page of events never finished loading.
+    const queryString = query.toString()
     const token = await options.getToken?.()
     const res = await (options.fetch ?? fetch)(
-      `${base}/${path}${query.size ? `?${query}` : ''}`,
+      `${base}/${path}${queryString ? `?${queryString}` : ''}`,
       {
         credentials: 'same-origin',
         cache: 'no-store',
@@ -355,7 +395,7 @@ export function createCloudHistoryClient(
       ),
     /** `archived`: the chats Settings > Archived lists, archived alone or with their project. */
     listChats: (page: CloudHistoryOptions & CloudHistoryArchivedFilter & { projectId?: string; search?: string } = {}) =>
-      get<CloudHistoryPage<CloudHistoryChat>>('chats', page, page.projectId, undefined, page.search, 'GET', page.archived),
+      get<CloudHistoryChatSearchPage>('chats', page, page.projectId, undefined, page.search, 'GET', page.archived),
     getChat: (chatId: string, signal?: AbortSignal) =>
       get<CloudHistoryChat>(`chats/${id(chatId)}`, { signal }),
     forkChat: (chatId: string, fork: CloudHistoryChatFork, signal?: AbortSignal) =>

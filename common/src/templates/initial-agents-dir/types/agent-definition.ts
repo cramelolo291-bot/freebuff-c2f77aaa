@@ -217,6 +217,11 @@ export interface AgentDefinition {
    */
   suppressCommitAttribution?: boolean
 
+  /** Freebuff's own: serve the new agent's tool and prompt texts. Internal,
+   * and gone once the new agent is released. Defaults to false.
+   */
+  agentV2?: boolean
+
   /** Opt in to in-process context compaction. Defaults to false.
    *
    * Compaction reserves input headroom and also runs after an idle gap. It is
@@ -239,6 +244,10 @@ export interface AgentDefinition {
         maxOutputTokens?: number
         cacheExpiryMs?: number | null
         cacheExpiryMinTokens?: number | null
+        /** `personal`: the conversation is an ongoing personal thread, not one
+         * task. The summary keeps the person, what they asked of the agent and
+         * what is open, and the newest turns stay word for word after it. */
+        summary?: 'personal'
       }
 
   /** Background information for the agent. Fairly optional. Prefer using instructionsPrompt for agent instructions. */

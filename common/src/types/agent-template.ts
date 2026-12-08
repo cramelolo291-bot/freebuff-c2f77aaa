@@ -141,6 +141,14 @@ export type AgentTemplate<
   /** List the spawnable agents once in the system prompt instead of after every user prompt. */
   spawnableAgentsInSystemPrompt?: boolean
   suppressCommitAttribution?: boolean
+  /**
+   * The new agent, which only admins get until its release
+   * (web/src/server/desktop-cloud/worker.ts). The runtime gives this agent the
+   * v2 texts: tool descriptions (common/src/tools/list-v2.ts) and the system
+   * information and Git blocks (system-prompt/prompts-v2.ts). Unset, a run is
+   * the old agent, byte for byte. Goes with the old texts on release day.
+   */
+  agentV2?: boolean
   compactContext?:
     | boolean
     | {
@@ -148,6 +156,8 @@ export type AgentTemplate<
         maxOutputTokens?: number
         cacheExpiryMs?: number | null
         cacheExpiryMinTokens?: number | null
+        /** Which summary a compaction writes (constants/compaction-summary.ts). */
+        summary?: 'personal'
       }
   outputMode: 'last_message' | 'all_messages' | 'structured_output'
   outputSchema?: z.ZodSchema<any>

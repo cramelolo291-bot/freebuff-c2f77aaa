@@ -12,17 +12,18 @@
 import type { FreebuffSubscriptionTierId } from '../constants/freebuff-subscriptions'
 
 /**
- * Who Community is on for. `members` for now (Victor, 2026-11-20): it went
- * out to every limited-access account for a day, and was pulled back to the
- * people who had already posted a site on it. Everyone else has Sites, as
- * before. An admin sees it by switching it on in Settings → Admin.
+ * Who Community is on for. `everyone` since 2026-11-24 (Victor: "community
+ * is ready. flip it on and change the sites section to be the new one for
+ * all users"): every account's Sites page is the shared one, with the
+ * listing tick box in the Publish menu. It was `members` from 2026-11-20
+ * (the people who had posted a site, and admins who switched it on in
+ * Settings → Admin); setting it back is the way to close it again.
  *
  * This is the workspace's rule alone (`communityShownFor`): the API answers
- * any signed-in account. Opening it to everyone is this constant, after the
- * launch steps in docs/freebuff-community.md.
+ * any signed-in account.
  */
 export type CommunityAudience = 'members' | 'everyone'
-export const COMMUNITY_AUDIENCE: CommunityAudience = 'members'
+export const COMMUNITY_AUDIENCE: CommunityAudience = 'everyone'
 
 /** Read through a function so a caller's comparison is not narrowed away. */
 export function communityAudience(): CommunityAudience {
@@ -179,6 +180,21 @@ export function formatCommunityCount(value: number): string {
   return `${scaled < 100 ? scaled.toFixed(1).replace(/\.0$/, '') : Math.round(scaled)}${unit}`
 }
 
+/** A captured screenshot's card copy: `…/community/thumbs/<post>/<ms>.webp`. */
+const CARD_THUMBNAIL = /(\/community\/thumbs\/[^/]+\/\d{13})\.webp$/
+
+/**
+ * The picture a post's own page and a shared link show. A site's screenshot
+ * is stored twice, side by side: the page at 1280 by 800 as the browser took
+ * it (`<ms>.jpg`), and a 640 by 400 copy for cards (`<ms>.webp`, a fifth of
+ * the bytes), which is what `thumbnailUrl` holds. Any other address (an
+ * owner's picture, a capture from before the card copies) is already the
+ * picture at full size.
+ */
+export function fullSizeCommunityThumbnail(url: string): string {
+  return url.replace(CARD_THUMBNAIL, '$1.jpg')
+}
+
 /** Everything a card needs to show who made something. */
 export type CommunityUser = {
   handle: string
@@ -211,7 +227,10 @@ export type CommunityPost = {
   tags: string[]
   /** The live address: a Freebuff site, or any address for a manual listing. */
   url: string
-  /** 16:10 landing screenshot; null until the first capture lands. */
+  /**
+   * 16:10 landing screenshot, sized for a card; null until the first capture
+   * lands. A post's own page shows `fullSizeCommunityThumbnail` of it.
+   */
   thumbnailUrl: string | null
   /** `site` is a published Freebuff site and can be embedded; `listing` was added by hand. */
   kind: 'site' | 'listing'
@@ -353,6 +372,18 @@ export type CommunityProfileSettings = {
   private: boolean
   /** Off: a published site stays out of the community until its owner posts it. */
   autoPost: boolean
+}
+
+/**
+ * One of the viewer's sites and its listing: `GET /community/sites`, and what
+ * listing one from the Sites page answers (`POST /community/sites/:id`).
+ * `live` is shown; `pending` waits for its review; `held` did not pass it;
+ * `hidden` is a site not published now. A site with none is not listed.
+ */
+export type CommunitySiteListing = {
+  siteId: string
+  postId: string
+  status: 'live' | 'pending' | 'held' | 'hidden'
 }
 
 export type CommunityMe = {

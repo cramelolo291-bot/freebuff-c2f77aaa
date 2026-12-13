@@ -7,6 +7,8 @@ import { NEXT_ADAPTER_VERSION, NEXT_WRANGLER_VERSION } from './versions'
 
 /** Keep this adapter/Wrangler pair together: the generated cache format is versioned. */
 export { NEXT_ADAPTER_VERSION, NEXT_WRANGLER_VERSION } from './versions'
+/** How long one preparation may run: install, Next.js build, OpenNext, Wrangler's dry run. */
+export const NEXT_PREPARE_MS = 15 * 60 * 1000
 export const NEXT_RESULT_PREFIX = 'FREEBUFF_NEXT_RESULT:'
 export const NEXT_ERROR_PREFIX = 'FREEBUFF_NEXT_ERROR:'
 export type NextPreparationResult = {
@@ -116,79 +118,139 @@ export async function prepareNextSite(
 ): Promise<NextPreparationResult> {
   // This program comes from stdin, not a file to bundle. Keep the native
   // import at runtime so Turbopack does not trace Node's flags as file paths.
-  const { spawn } = await import(
+  const { spawn, execFile } = await import(
     /* webpackIgnore: true */ /* turbopackIgnore: true */ 'node:child_process'
   )
-  const stdout = await new Promise<string>((resolve, reject) => {
-    const buildSignal = AbortSignal.any([
-      AbortSignal.timeout(15 * 60 * 1000),
-      ...(signal ? [signal] : []),
-    ])
-    const child = spawn('node', ['--input-type=module', '-'], {
-      cwd,
-      signal: buildSignal,
-      detached: process.platform !== 'win32',
-      env: nextPreparationEnvironment(process.env),
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    const stop = () => {
-      if (process.platform !== 'win32' && child.pid) {
-        try {
-          process.kill(-child.pid, 'SIGTERM')
-        } catch {
-          /* Already exited. */
-        }
-      }
-    }
-    buildSignal.addEventListener('abort', stop, { once: true })
-    let output = ''
-    let errorOutput = ''
-    child.stdout.on('data', (data: Buffer) => {
-      output = (output + data.toString()).slice(-64 * 1024)
-    })
-    child.stderr.on('data', (data: Buffer) => {
-      errorOutput = (errorOutput + data.toString()).slice(-4096)
-    })
-    child.once('error', () =>
-      reject(
-        new SitesClientError(
-          400,
-          'next_prepare_failed',
-          buildSignal.aborted
-            ? 'Next.js preparation was cancelled or exceeded its 15-minute limit.'
-            : 'Next.js preparation needs Node.js 20.19 or newer in the workspace PATH.',
-        ),
-      ),
+  const buildSignal = AbortSignal.any([
+    AbortSignal.timeout(NEXT_PREPARE_MS),
+    ...(signal ? [signal] : []),
+  ])
+  const cancelled = () =>
+    new SitesClientError(
+      400,
+      'next_prepare_failed',
+      'Next.js preparation was cancelled or exceeded its 15-minute limit.',
     )
-    child.once('close', (code) => {
-      buildSignal.removeEventListener('abort', stop)
-      code === 0
-        ? resolve(output)
-        : reject(
-            new SitesClientError(
-              400,
-              'next_prepare_failed',
-              parseNextPreparationError(errorOutput) ??
-                'Next.js preparation failed. Inspect freebuff-sites-build/build.log in the project.',
-            ),
-          )
+  const noRuntime = () =>
+    new SitesClientError(
+      400,
+      'next_prepare_failed',
+      'Next.js preparation needs Node.js 20.19 or newer in the workspace PATH.',
+    )
+  // Resolves null when `command` is not installed.
+  const attempt = (command: string, args: string[]) =>
+    new Promise<string | null>((resolve, reject) => {
+      if (buildSignal.aborted) return reject(cancelled())
+      // No `signal` option: on abort Node would end only `node` itself, before
+      // stopPreparation could find the install and build it started (below).
+      const child = spawn(command, args, {
+        cwd,
+        detached: process.platform !== 'win32',
+        env: {
+          ...nextPreparationEnvironment(process.env),
+          // Desktop's orchestrator runs on its bundled Bun (bundled-bun-env.ts gives agent commands
+          // the same path): the last place a Bun project's preparation looks for Bun.
+          ...(process.versions.bun ? { FREEBUFF_BUN: process.execPath } : {}),
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      const stop = () => {
+        if (child.pid)
+          stopPreparation(child.pid, process.platform, {
+            kill: process.kill.bind(process),
+            taskkill: (pid, done) =>
+              execFile(
+                'taskkill',
+                ['/PID', String(pid), '/T', '/F'],
+                { windowsHide: true, timeout: 5_000 },
+                () => done(),
+              ),
+            killRoot: () => child.kill(),
+          })
+        reject(cancelled())
+      }
+      buildSignal.addEventListener('abort', stop, { once: true })
+      let output = ''
+      let errorOutput = ''
+      child.stdout.on('data', (data: Buffer) => {
+        output = (output + data.toString()).slice(-64 * 1024)
+      })
+      child.stderr.on('data', (data: Buffer) => {
+        errorOutput = (errorOutput + data.toString()).slice(-4096)
+      })
+      child.once('error', (error: NodeJS.ErrnoException) => {
+        buildSignal.removeEventListener('abort', stop)
+        if (buildSignal.aborted) reject(cancelled())
+        else if (error.code === 'ENOENT') resolve(null)
+        else reject(noRuntime())
+      })
+      child.once('close', (code) => {
+        buildSignal.removeEventListener('abort', stop)
+        if (buildSignal.aborted) return reject(cancelled())
+        code === 0
+          ? resolve(output)
+          : reject(
+              new SitesClientError(
+                400,
+                'next_prepare_failed',
+                parseNextPreparationError(errorOutput) ??
+                  'Next.js preparation failed. Inspect freebuff-sites-build/build.log in the project.',
+              ),
+            )
+      })
+      // The generated program exceeds Windows' command-line limit. Stream it to
+      // the runtime instead; a child that exits/aborts before reading reports via close.
+      child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+        // A runtime that never started is reported by 'error' above.
+        if (error.code === 'EPIPE' || !child.pid) return
+        child.kill()
+        reject(
+          new SitesClientError(
+            400,
+            'next_prepare_failed',
+            'Could not send the Next.js preparation program to Node.js.',
+          ),
+        )
+      })
+      child.stdin.end(nextPreparationScript({ projectDirectory, ...options }))
     })
-    // The generated program exceeds Windows' command-line limit. Stream it to
-    // Node instead; a child that exits/aborts before reading reports via close.
-    child.stdin.on('error', (error: NodeJS.ErrnoException) => {
-      if (error.code === 'EPIPE') return
-      child.kill()
-      reject(
-        new SitesClientError(
-          400,
-          'next_prepare_failed',
-          'Could not send the Next.js preparation program to Node.js.',
-        ),
-      )
-    })
-    child.stdin.end(nextPreparationScript({ projectDirectory, ...options }))
-  })
+  // Desktop's orchestrator runs on Bun, which prepares a Bun project when the
+  // computer has no Node.js. --no-env-file: Bun would otherwise load the
+  // project's .env into the program, which Node never does.
+  const stdout =
+    (await attempt('node', ['--input-type=module', '-'])) ??
+    (process.versions.bun
+      ? await attempt(process.execPath, ['--no-env-file', 'run', '-'])
+      : null)
+  if (stdout === null) throw noRuntime()
   return parseNextPreparationOutput(stdout)
+}
+
+/**
+ * Ends a preparation and everything it started. On Windows `child.kill()` ends
+ * only `node`; the package install and `next build` under it kept running,
+ * holding the project's files when the build was tried again, so the tree is
+ * killed while its root still exists (`taskkill /T`), and `node` itself only
+ * after. Elsewhere the preparation leads its own process group.
+ */
+export function stopPreparation(
+  pid: number,
+  platform: NodeJS.Platform,
+  deps: {
+    kill: (pid: number, signal: NodeJS.Signals) => void
+    taskkill: (pid: number, done: () => void) => void
+    killRoot: () => void
+  },
+) {
+  if (platform === 'win32') {
+    deps.taskkill(pid, deps.killRoot)
+    return
+  }
+  try {
+    deps.kill(-pid, 'SIGTERM')
+  } catch {
+    /* Already exited. */
+  }
 }
 
 /** Build children must not inherit the signed-in platform's credentials. */
@@ -228,8 +290,8 @@ export function nextPreparationEnvironment(
 // TypeScript loader, dependencies, filesystem or credentials.
 const NEXT_PREPARATION_PROGRAM = String.raw`
 import { readFile, writeFile, mkdir, readdir, realpath, lstat, copyFile, open, rm } from 'node:fs/promises';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { resolve, relative, join, dirname, extname, isAbsolute, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { resolve, relative, join, dirname, basename, extname, isAbsolute, sep, delimiter } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -269,6 +331,8 @@ try {
     child.once('error', reject);
     child.once('close', (code, signal) => code === 0 ? resolve() : reject(new Error([command, ...args].join(' ') + (signal ? ' was stopped by ' + signal : ' exited with code ' + code))));
   });
+  // The runtime this program runs on, for the programs it starts itself.
+  const runSelf = (args) => run(process.execPath, process.versions.bun ? ['--no-env-file', ...args] : args);
   const projectRequire = createRequire(pkgPath);
   // Read node_modules directly, the way Node walks it. Asking Node to resolve a
   // package before it is installed makes Node 20, 24 and 26 remember that it has
@@ -301,12 +365,31 @@ try {
       if(manager||directory===root)break;
     }
   }
-  manager ||= 'npm';
+  // This program runs on Bun only when the computer has no Node.js (prepareNextSite). npm, pnpm and Yarn
+  // need Node, and OpenNext builds with the project's manager, so only a Bun project can be prepared.
+  manager ||= process.versions.bun ? 'bun' : 'npm';
   if (!['bun','npm','pnpm','yarn'].includes(manager)) throw safeError('Use npm, Bun, pnpm or Yarn to install this Next.js project.');
+  if (process.versions.bun && manager !== 'bun') throw safeError('Next.js preparation needs Node.js 20.19 or newer in the workspace PATH to build a project that installs with ' + manager + '. Install Node.js, then publish again.');
   stage = 'installing the OpenNext adapter';
+  // A Bun installed after Desktop started, or whose installer only set BUN_INSTALL, is missing from
+  // the PATH this process inherited, and spawn('bun') was ENOENT with Bun installed. Look where Bun
+  // installs itself, then at the Bun the host runs on, and put its folder on PATH: OpenNext's build
+  // runs "bun run build" by name.
+  let bun = 'bun';
+  if (manager === 'bun') {
+    const name = process.platform === 'win32' ? 'bun.exe' : 'bun';
+    const isFile = (path) => { try { return statSync(path).isFile(); } catch { return false; } };
+    if (!(childEnv.PATH || '').split(delimiter).some((dir) => dir && isFile(join(dir, name)))) {
+      const homes = [process.env.USERPROFILE, process.env.HOME].filter(Boolean).map((home) => join(home, '.bun', 'bin', name));
+      const found = [process.env.BUN_INSTALL && join(process.env.BUN_INSTALL, 'bin', name), ...homes, process.env.FREEBUFF_BUN].find((path) => path && isAbsolute(path) && basename(path).toLowerCase() === name && isFile(path));
+      if (!found) throw safeError('This project installs with Bun, but Bun was not found on PATH or in ~/.bun/bin. Install Bun, then prepare the project again.');
+      bun = found;
+      childEnv.PATH = childEnv.PATH ? childEnv.PATH + delimiter + dirname(found) : dirname(found);
+    }
+  }
   if (installed('@opennextjs/cloudflare') !== input.adapterVersion || installed('wrangler') !== input.wranglerVersion || !installed('next')) {
     const invocation=input.installCommands[process.platform==='win32'?'win32':'posix'][manager];
-    const command=invocation.command==='cmd.exe'?(childEnv.ComSpec||'cmd.exe'):invocation.command;
+    const command=invocation.command==='cmd.exe'?(childEnv.ComSpec||'cmd.exe'):invocation.command==='bun'?bun:invocation.command;
     await run(command, invocation.args, invocation.windowsVerbatimArguments);
   }
   const currentPackage = await json(pkgPath);
@@ -343,8 +426,19 @@ try {
   let previous = {};
   for (const name of ['freebuff.wrangler.jsonc','wrangler.jsonc','wrangler.json','wrangler.toml']) {
     if (await exists(join(project,name))) {
-      const {unstable_readConfig}=await import(pathToFileURL(projectRequire.resolve('wrangler')).href);
-      previous=await unstable_readConfig({config:join(project,name)});
+      if (process.versions.bun) {
+        // Bun's resolver keeps node_modules as this run first saw it, so Wrangler installed above cannot be
+        // imported here: a fresh Bun reads the configuration.
+        const configPath = join(out, 'wrangler-config.json');
+        await runSelf(['-e', 'const { createRequire } = await import("node:module"); const { writeFileSync } = await import("node:fs"); const { pathToFileURL } = await import("node:url");'
+          + ' const { unstable_readConfig } = await import(pathToFileURL(createRequire(' + JSON.stringify(pkgPath) + ').resolve("wrangler")).href);'
+          + ' writeFileSync(' + JSON.stringify(configPath) + ', JSON.stringify(await unstable_readConfig(' + JSON.stringify({config:join(project,name)}) + ')));']);
+        previous = JSON.parse(await readFile(configPath, 'utf8'));
+        await rm(configPath, { force: true });
+      } else {
+        const {unstable_readConfig}=await import(pathToFileURL(projectRequire.resolve('wrangler')).href);
+        previous=await unstable_readConfig({config:join(project,name)});
+      }
       break;
     }
   }
@@ -384,7 +478,7 @@ try {
   if (missingIgnores.length) await writeFile(ignorePath, ignore + (ignore.endsWith('\n') || !ignore ? '' : '\n') + missingIgnores.join('\n') + '\n');
   stage = 'building Next.js for Workers';
   const adapterCli = join(packageRoot('@opennextjs/cloudflare'), 'dist/cli/index.js');
-  await run(process.execPath, [adapterCli,'build','--config','freebuff.wrangler.jsonc','--openNextConfigPath','freebuff.open-next.config.ts']);
+  await runSelf([adapterCli,'build','--config','freebuff.wrangler.jsonc','--openNextConfigPath','freebuff.open-next.config.ts']);
   stage = 'preparing the Worker and public assets';
   const walk = async (folder, fn, prefix = '', depth = 0) => {
     if (depth > 20) throw safeError('The Next.js build output is nested too deeply.');
@@ -400,14 +494,16 @@ try {
   await mkdir(publicDir);
   await walk(join(project,'.open-next/assets'), async (path,name) => {
     if (name.endsWith('.map')) return;
-    if (name.split('/').some((part) => part.startsWith('.') || part === 'node_modules' || /\.(pem|key|p12|pfx)$/i.test(part))) throw safeError('Next.js static output contains a private or hidden file. Remove it from public/ before publishing.');
-    if (assets.length >= 1000) throw safeError('A site may contain at most 1,000 static assets.');
+    const parts = name.split('/');
+    if (['.DS_Store', '.gitkeep', 'Thumbs.db', 'desktop.ini'].includes(parts[parts.length - 1]) && !parts.slice(0, -1).some((part) => part.startsWith('.') || part === 'node_modules')) return;
+    if (parts.some((part) => part.startsWith('.') || part === 'node_modules' || /\.(pem|key|p12|pfx)$/i.test(part))) throw safeError('Next.js static output contains a private or hidden file. Remove it from public/ before publishing.');
+    if (assets.length >= 20000) throw safeError('A site may contain at most 20,000 files.');
     await mkdir(dirname(join(publicDir,name)),{recursive:true});
     await copyFile(path,join(publicDir,name));
     assets.push('/' + name);
   });
   if (!assets.includes('/_headers')) {
-    if (assets.length >= 1000) throw safeError('A site may contain at most 1,000 static assets, including its asset headers configuration.');
+    if (assets.length >= 20000) throw safeError('A site may contain at most 20,000 files, including its asset headers configuration.');
     await writeFile(join(publicDir,'_headers'),'/_next/static/*\n  Cache-Control: public,max-age=31536000,immutable\n');
     assets.push('/_headers');
   }
@@ -442,7 +538,7 @@ try {
   delete deployConfig.durable_objects;delete deployConfig.migrations;
   const deployConfigPath=join(out,'deploy.wrangler.json');
   await writeFile(deployConfigPath,JSON.stringify(deployConfig,null,2));
-  await run(process.execPath,[wranglerCli,'deploy','--dry-run','--config',deployConfigPath,'--outdir',workerDir]);
+  await runSelf([wranglerCli,'deploy','--dry-run','--config',deployConfigPath,'--outdir',workerDir]);
   const modules = [];
   await walk(workerDir,async (path,name) => {
     if (name.endsWith('.map') || name === 'README.md') return;
@@ -455,22 +551,29 @@ try {
   await rm(cacheDir,{recursive:true,force:true});
   await mkdir(cacheDir);
   const cache = [];
-  await walk(join(project,'.open-next/cache'),async (path,name) => {
-    const parts=name.split('/'), isFetch=parts[0]==='__fetch';
-    if(isFetch) parts.shift();
-    const buildId=parts.shift();
-    if(!buildId || !/^[A-Za-z0-9_-]+$/.test(buildId) || !parts.length || (!isFetch && !name.endsWith('.cache'))) throw safeError('OpenNext produced an unsupported cache entry.');
-    const route='/' + parts.join('/').replace(isFetch ? /$^/ : /\.cache$/,'');
-    const hash=createHash('sha256').update(route).digest('hex');
-    const key='incremental-cache/'+buildId+'/'+hash+(isFetch?'.fetch':'.cache');
-    const file=cache.length+'.json';
-    await copyFile(path,join(cacheDir,file));
-    cache.push({key,path:'cache/'+file});
-  });
+  const openNextCacheDir = join(project,'.open-next/cache');
+  if (await exists(openNextCacheDir)) {
+    await walk(openNextCacheDir,async (path,name) => {
+      const parts=name.split('/'), isFetch=parts[0]==='__fetch';
+      if(isFetch) parts.shift();
+      const buildId=parts.shift();
+      if(!buildId || !/^[A-Za-z0-9_-]+$/.test(buildId) || !parts.length || (!isFetch && !name.endsWith('.cache'))) throw safeError('OpenNext produced an unsupported cache entry.');
+      const route='/' + parts.join('/').replace(isFetch ? /$^/ : /\.cache$/,'');
+      const hash=createHash('sha256').update(route).digest('hex');
+      const key='incremental-cache/'+buildId+'/'+hash+(isFetch?'.fetch':'.cache');
+      const file=cache.length+'.json';
+      await copyFile(path,join(cacheDir,file));
+      cache.push({key,path:'cache/'+file});
+    });
+  }
   const manifest={runtime:'opennext',...(realtime?{realtime:true}:{}),entrypoint:'deploy-entry.js',compatibilityDate:localConfig.compatibility_date,compatibilityFlags:hostedFlags,modules,assetsDirectory:'assets',cache,spa:false};
   await writeFile(join(out,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
-  stage = 'seeding the local preview cache';
-  await run(process.execPath,[adapterCli,'populateCache','local','--config','freebuff.wrangler.jsonc']);
+  // Only the local Wrangler preview reads this cache, never the publish. On Bun, Miniflare's R2 writes
+  // time out and retry until the 15-minute limit, so the preview renders those pages on demand instead.
+  if (cache.length && !process.versions.bun) {
+    stage = 'seeding the local preview cache';
+    await runSelf([adapterCli,'populateCache','local','--config','freebuff.wrangler.jsonc']);
+  }
   await log.close(); log=undefined;
   process.stdout.write('FREEBUFF_NEXT_RESULT:'+JSON.stringify({runtime:'opennext',manifestPath:slash(relative(root,join(out,'manifest.json'))),localWranglerConfigPath:slash(relative(root,join(project,'freebuff.wrangler.jsonc'))),...(realtime?{realtimeWranglerConfigPath:slash(relative(root,join(project,'freebuff-realtime/wrangler.jsonc')))}:{}),logPath,nextVersion,adapterVersion:input.adapterVersion})+'\n');
 } catch(error) {

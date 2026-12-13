@@ -607,6 +607,13 @@ export const FREEBUFF_GEMINI_4_ARGON_REASONING_EFFORT = 'medium' as const
  *  `allow_fallbacks: false` in applyOpenRouterProviderRouting. */
 export const SOLAR_PRO_4_OPENROUTER_ENDPOINT = 'upstage'
 
+/** OpenRouter's slug for Solar Mini 4.5, which replaced Solar Mini 4 behind
+ *  `upstage/solar-mini4` on 2026-12-03. The catalog id stays
+ *  FREEBUFF_SOLAR_MINI_4_MODEL_ID (saved picks, agents and shipped clients
+ *  key on it); the request to OpenRouter, and so the usage it reports, name
+ *  this slug. */
+export const SOLAR_MINI_4_5_OPENROUTER_MODEL = 'upstage/solar-mini-4-5'
+
 /**
  * Gemini 3.8 Flash (Google), served through OpenRouter. The id is OpenRouter's
  * own slug, so it falls through to the default OpenRouter route with no
@@ -1089,7 +1096,7 @@ export const EFFORTS_THROUGH_MAX = [
  * Instant stop (product, 2026-11-24, Victor). `low` still thinks. The server
  * turns `minimal` on a DeepSeek V4 model into `reasoning.enabled: false`
  * (applyFreebuffReasoningDefaults), which every DeepSeek lane honours, and the
- * pickers name the ladder Instant, Medium, High, Max (reasoningEffortLabel).
+ * pickers name the ladder Instant, Balanced, High, Max (reasoningEffortLabel).
  */
 const DEEPSEEK_V4_REASONING_EFFORTS = ['minimal', 'low', 'high', 'max'] as const
 /** Ox Alpha's native ladder, read off the endpoint's `supported_efforts`.
@@ -2779,7 +2786,7 @@ const SOLAR_PRO_4_MODEL = {
  */
 const SOLAR_MINI_4_MODEL = {
   id: FREEBUFF_SOLAR_MINI_4_MODEL_ID,
-  displayName: 'Solar Mini 4',
+  displayName: 'Solar Mini 4.5',
   tagline: 'Fast and light',
   availability: 'always',
   // As Pro 4: labelled for AI training, and traced.

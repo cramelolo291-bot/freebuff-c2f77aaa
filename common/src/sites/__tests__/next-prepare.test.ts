@@ -6,6 +6,7 @@ import {
   readFile,
   rename,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -19,6 +20,7 @@ import {
   nextInstallInvocation,
   nextPreparationEnvironment,
   prepareNextSite,
+  stopPreparation,
 } from '../next-prepare'
 
 const roots: string[] = []
@@ -239,6 +241,110 @@ test.skipIf(process.platform === 'win32')(
   },
 )
 
+// User report 2026-12-03: on Windows a Bun project failed with "spawn bun ENOENT" while Bun sat in
+// ~/.bun/bin, off the PATH Desktop started with. OpenNext's build then runs "bun run build" by
+// name, so finding Bun for the install alone is not enough.
+const node = Bun.which('node')
+test.skipIf(process.platform === 'win32' || !node)(
+  'a Bun project installs and builds with a Bun that is in ~/.bun/bin but not on PATH',
+  async () => {
+    const root = await fixture()
+    await writeFile(join(root, 'bun.lock'), '{}\n')
+    const adapter = join(root, 'node_modules/@opennextjs/cloudflare/dist/cli/index.js')
+    await writeFile(
+      adapter,
+      `import {execSync} from 'node:child_process'; execSync('bun run build');\n` +
+        (await readFile(adapter, 'utf8')),
+    )
+    const staged = join(root, 'staged')
+    await mkdir(staged)
+    await rename(join(root, 'node_modules/@opennextjs'), join(staged, 'scope'))
+    const home = join(root, 'home')
+    await mkdir(join(home, '.bun/bin'), { recursive: true })
+    await writeFile(
+      join(home, '.bun/bin/bun'),
+      `#!/bin/sh\ncase "$1" in\n  add) echo "$@" > bun-add.txt; /bin/mv '${join(staged, 'scope')}' node_modules/@opennextjs ;;\n  run) echo "$@" > bun-run.txt ;;\nesac\n`,
+      { mode: 0o755 },
+    )
+    // PATH holds node alone.
+    const nodeOnly = join(root, 'node-only')
+    await mkdir(nodeOnly)
+    await symlink(node!, join(nodeOnly, 'node'))
+    const previous = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      BUN_INSTALL: process.env.BUN_INSTALL,
+    }
+    try {
+      process.env.PATH = nodeOnly
+      process.env.HOME = home
+      delete process.env.BUN_INSTALL
+      expect((await prepareNextSite(root)).runtime).toBe('opennext')
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+    expect(await readFile(join(root, 'bun-add.txt'), 'utf8')).toBe(
+      `add --dev --exact @opennextjs/cloudflare@${NEXT_ADAPTER_VERSION} wrangler@${NEXT_WRANGLER_VERSION}\n`,
+    )
+    expect(await readFile(join(root, 'bun-run.txt'), 'utf8')).toBe('run build\n')
+  },
+)
+
+// Desktop publishes from computers without Node.js on the Bun its orchestrator runs on (as static
+// sites do since #13295); before, every Next.js publish there failed with "needs Node.js".
+async function withoutNode<T>(root: string, run: () => Promise<T>) {
+  const empty = join(root, 'empty-bin')
+  await mkdir(empty)
+  const previous = process.env.PATH
+  try {
+    process.env.PATH = empty
+    return await run()
+  } finally {
+    if (previous === undefined) delete process.env.PATH
+    else process.env.PATH = previous
+  }
+}
+
+test.skipIf(process.platform === 'win32')(
+  'without Node.js a Bun project prepares on the host Bun, never loading .env or seeding the preview cache',
+  async () => {
+    const root = await fixture()
+    await writeFile(join(root, 'bun.lock'), '{}\n')
+    await writeFile(join(root, '.env'), 'FREEBUFF_ENV_PROBE=leaked\n')
+    const adapter = join(root, 'node_modules/@opennextjs/cloudflare/dist/cli/index.js')
+    await writeFile(
+      adapter,
+      `import {appendFileSync} from 'node:fs'; appendFileSync('adapter-runs.txt', JSON.stringify({bun: !!process.versions.bun, env: process.env.FREEBUFF_ENV_PROBE ?? null, args: process.argv.slice(2, 3)}) + '\\n');\n` +
+        (await readFile(adapter, 'utf8')),
+    )
+    const result = await withoutNode(root, () => prepareNextSite(root))
+    expect(result.runtime).toBe('opennext')
+    expect(
+      (await readFile(join(root, 'adapter-runs.txt'), 'utf8')).trim().split('\n'),
+    ).toEqual([JSON.stringify({ bun: true, env: null, args: ['build'] })])
+    const local = await readFile(join(root, result.localWranglerConfigPath), 'utf8')
+    expect(local).toContain('NOTES')
+    expect(local).toContain('http://localhost:8787')
+    const bundle = await bundleSite(root, result.manifestPath)
+    expect(bundle.cache?.length).toBe(2)
+  },
+)
+
+test.skipIf(process.platform === 'win32')(
+  'without Node.js an npm project asks for Node.js before installing anything',
+  async () => {
+    const root = await fixture()
+    await writeFile(join(root, 'package-lock.json'), '{}\n')
+    await rm(join(root, 'node_modules/wrangler'), { recursive: true })
+    await expect(withoutNode(root, () => prepareNextSite(root))).rejects.toThrow(
+      'Next.js preparation needs Node.js 20.19 or newer in the workspace PATH to build a project that installs with npm.',
+    )
+  },
+)
+
 test('refuses to overwrite an existing deployment config or unrelated output directory', async () => {
   const root = await fixture()
   await writeFile(
@@ -433,4 +539,153 @@ test('cache files stay private even if a manifest attempts to use the private ca
   await expect(bundleSite(root, result.manifestPath)).rejects.toThrow(
     'Invalid deploy manifest',
   )
+})
+
+test('a stopped preparation on Windows kills the whole tree first, then node itself', () => {
+  const calls: string[] = []
+  stopPreparation(4242, 'win32', {
+    kill: () => calls.push('kill'),
+    taskkill: (pid, done) => {
+      calls.push(`taskkill ${pid}`)
+      done()
+    },
+    killRoot: () => calls.push('killRoot'),
+  })
+  expect(calls).toEqual(['taskkill 4242', 'killRoot'])
+})
+
+test('elsewhere a stopped preparation ends its process group', () => {
+  const calls: unknown[][] = []
+  stopPreparation(4242, 'linux', {
+    kill: (...args) => calls.push(args),
+    taskkill: () => calls.push(['taskkill']),
+    killRoot: () => calls.push(['killRoot']),
+  })
+  expect(calls).toEqual([[-4242, 'SIGTERM']])
+  // A preparation that already exited is not an error.
+  expect(() =>
+    stopPreparation(4242, 'darwin', {
+      kill: () => {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+      },
+      taskkill: () => {},
+      killRoot: () => {},
+    }),
+  ).not.toThrow()
+})
+
+test.skipIf(process.platform === 'win32')(
+  'cancelling a preparation answers at once and ends the build it started',
+  async () => {
+    const root = await fixture()
+    await writeFile(
+      join(root, 'node_modules/@opennextjs/cloudflare/dist/cli/index.js'),
+      `
+      import {spawn} from 'node:child_process';
+      import {writeFile} from 'node:fs/promises';
+      const build=spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'});
+      await writeFile('build.pid',String(build.pid));
+      await new Promise(()=>{});
+    `,
+    )
+    const controller = new AbortController()
+    const preparing = prepareNextSite(root, '.', controller.signal)
+    const caught = preparing.catch((error: Error) => error)
+    let pid = 0
+    try {
+      for (let i = 0; i < 200 && !pid; i++) {
+        pid = Number(await readFile(join(root, 'build.pid'), 'utf8').catch(() => '0'))
+        if (!pid) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(pid).toBeGreaterThan(0)
+      const started = Date.now()
+      controller.abort()
+      const error = await caught
+      expect(Date.now() - started).toBeLessThan(2_000)
+      expect((error as Error).message).toContain('cancelled or exceeded its 15-minute limit')
+      const alive = () => {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      }
+      for (let i = 0; i < 60 && alive(); i++)
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(alive()).toBe(false)
+    } finally {
+      if (pid) {
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {
+          /* Already ended. */
+        }
+      }
+    }
+  },
+)
+
+test('a Next.js build without an .open-next/cache directory succeeds with an empty cache manifest', async () => {
+  const root = await fixture()
+  await writeFile(
+    join(root, 'node_modules/@opennextjs/cloudflare/dist/cli/index.js'),
+    `
+    import {mkdir,writeFile} from 'node:fs/promises';
+    if(process.argv.includes('populateCache')) process.exit(42);
+    for(const path of ['.next','.open-next/assets/_next/static']) await mkdir(path,{recursive:true});
+    await writeFile('.next/BUILD_ID','build-dynamic');
+    await writeFile('.next/prerender-manifest.json',JSON.stringify({preview:{previewModeId:'b'.repeat(32)}}));
+    await writeFile('.open-next/worker.js','export default {fetch:()=>new Response("Next")}; export class DOQueueHandler{}; export class DOShardedTagCache{};');
+    await writeFile('.open-next/assets/_next/static/app.js','console.log("public")');
+  `,
+  )
+  const result = await prepareNextSite(root)
+  expect(result.runtime).toBe('opennext')
+  const manifest = JSON.parse(
+    await readFile(join(root, result.manifestPath), 'utf8'),
+  )
+  expect(manifest.cache).toEqual([])
+  const bundle = await bundleSite(root, result.manifestPath)
+  expect(bundle.cache).toEqual([])
+})
+
+test('Next.js asset staging ignores OS/repo junk files (.DS_Store, .gitkeep, Thumbs.db) while still refusing .env', async () => {
+  const root = await fixture()
+  await writeFile(
+    join(root, 'node_modules/@opennextjs/cloudflare/dist/cli/index.js'),
+    `
+    import {mkdir,writeFile} from 'node:fs/promises';
+    for(const path of ['.next','.open-next/assets/_next/static','.open-next/assets/images']) await mkdir(path,{recursive:true});
+    await writeFile('.next/BUILD_ID','build-junk');
+    await writeFile('.next/prerender-manifest.json',JSON.stringify({preview:{previewModeId:'c'.repeat(32)}}));
+    await writeFile('.open-next/worker.js','export default {fetch:()=>new Response("Next")}; export class DOQueueHandler{}; export class DOShardedTagCache{};');
+    await writeFile('.open-next/assets/_next/static/app.js','console.log("ok")');
+    await writeFile('.open-next/assets/.DS_Store','finder');
+    await writeFile('.open-next/assets/images/.gitkeep','');
+    await writeFile('.open-next/assets/images/Thumbs.db','win');
+    await writeFile('.open-next/assets/images/logo.png','png');
+  `,
+  )
+  const result = await prepareNextSite(root)
+  const bundle = await bundleSite(root, result.manifestPath)
+  const paths = (bundle.assets ?? []).map((a) => a.path)
+  expect(paths).toContain('/images/logo.png')
+  expect(paths).not.toContain('/.DS_Store')
+  expect(paths).not.toContain('/images/.gitkeep')
+  expect(paths).not.toContain('/images/Thumbs.db')
+
+  // Private dotfiles like .env in public/ must still be refused.
+  await writeFile(
+    join(root, 'node_modules/@opennextjs/cloudflare/dist/cli/index.js'),
+    `
+    import {mkdir,writeFile} from 'node:fs/promises';
+    for(const path of ['.next','.open-next/assets/_next/static']) await mkdir(path,{recursive:true});
+    await writeFile('.next/BUILD_ID','build-secret');
+    await writeFile('.next/prerender-manifest.json',JSON.stringify({preview:{previewModeId:'c'.repeat(32)}}));
+    await writeFile('.open-next/worker.js','export default {fetch:()=>new Response("Next")}; export class DOQueueHandler{}; export class DOShardedTagCache{};');
+    await writeFile('.open-next/assets/.env','SECRET=1');
+  `,
+  )
+  await expect(prepareNextSite(root)).rejects.toThrow('private or hidden file')
 })

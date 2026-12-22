@@ -164,14 +164,16 @@ describe('per-model effort ladders', () => {
     // requested→actual mapping for flash and pro, and low is a real template on
     // both. Medium is not, on either, so it must not appear as a rung.
     // `minimal` is thinking off, the Instant stop (2026-11-24).
-    for (const id of [
-      FREEBUFF_DEEPSEEK_V4_PRO_MODEL_ID,
-      FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID,
-    ]) {
+    // Flash starts on low since 2026-12-17, Pro on high.
+    for (const [id, start] of [
+      [FREEBUFF_DEEPSEEK_V4_PRO_MODEL_ID, 'high'],
+      [FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID, 'low'],
+    ] as const) {
       expect(getFreebuffModelEfforts(id)).toEqual(['minimal', 'low', 'high', 'max'])
-      expect(resolveFreebuffReasoningEffort(id, undefined)).toBe('high')
-      expect(getFreebuffModelReasoningEffort(id)).toBe('high')
+      expect(resolveFreebuffReasoningEffort(id, undefined)).toBe(start)
+      expect(getFreebuffModelReasoningEffort(id)).toBe(start)
       expect(resolveFreebuffReasoningEffort(id, 'medium')).toBe('high')
+      expect(resolveFreebuffReasoningEffort(id, 'high')).toBe('high')
       expect(resolveFreebuffReasoningEffort(id, 'max')).toBe('max')
       expect(resolveFreebuffReasoningEffort(id, 'low')).toBe('low')
     }
@@ -243,12 +245,12 @@ describe('per-model effort ladders', () => {
   })
 })
 
-test('a rung is named by its ladder: DeepSeek reads Instant, Medium, High, Max, and Instant never thinks', () => {
+test('a rung is named by its ladder: DeepSeek reads Instant, Balanced, High, Max, and Instant never thinks', () => {
   const name = (ladder: readonly ReasoningEffort[]) =>
     ladder.map((effort) => reasoningEffortLabel(effort, ladder))
-  expect(name(['minimal', 'low', 'high', 'max'])).toEqual(['Instant', 'Medium', 'High', 'Max'])
-  expect(name(['minimal', 'low', 'high'])).toEqual(['Instant', 'Medium', 'High'])
+  expect(name(['minimal', 'low', 'high', 'max'])).toEqual(['Instant', 'Balanced', 'High', 'Max'])
+  expect(name(['minimal', 'low', 'high'])).toEqual(['Instant', 'Balanced', 'High'])
   // Elsewhere each rung is itself: an OpenAI `minimal` still thinks.
-  expect(name(EFFORTS_THROUGH_XHIGH)).toEqual(['Minimal', 'Low', 'Medium', 'High', 'Extra high'])
+  expect(name(EFFORTS_THROUGH_XHIGH)).toEqual(['Minimal', 'Low', 'Balanced', 'High', 'Extra high'])
   expect(name(['low', 'high'])).toEqual(['Low', 'High'])
 })

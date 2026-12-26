@@ -65,6 +65,15 @@ export type SitePublishResult =
       siteId: string
       environment: 'preview' | 'production'
       url: string
+      /**
+       * The deploy landed, but its own address answers 404: the upload has no
+       * `/index.html` and no `_redirects`, and its entrypoint is the stock
+       * assets passthrough, so nothing else can answer `/`
+       * (`deployWithoutRootDocument` in web `contracts.ts`). Absent from older
+       * servers, and never set for the larger "might not answer" half of that
+       * signal, where most sites do answer.
+       */
+      rootDocumentMissing?: true
     }
   | {
       type: 'error'
@@ -219,7 +228,10 @@ const FAILURE_MESSAGES: [start: string, reason: string][] = [
   ['Deploy this environment before', 'sites_deploy_required'],
   ['Deploy Production before connecting a domain', 'sites_deploy_required'],
   ['Deploy Production first', 'sites_deploy_required'],
+  // The client's own fixed sentence, which an installed Desktop still ships,
+  // and the server's, which names the binding and what holds it.
   ['That name is already used by a database', 'sites_binding_exists'],
+  ['This environment already uses the name ', 'sites_binding_exists'],
   ['This site is being deleted', 'sites_site_deleting'],
   ['Too many site file uploads', 'sites_upload_rate_limited'],
   ['Update Freebuff, then deploy again', 'sites_site_files_not_inline'],
@@ -423,7 +435,15 @@ function parseEvent(line: string): SitePublishEvent | null {
       typeof value.url === 'string' &&
       ['preview', 'production'].includes(value.environment)
     )
-      return value
+      return {
+        type: 'done',
+        siteId: value.siteId,
+        environment: value.environment,
+        url: value.url,
+        ...(value.rootDocumentMissing === true
+          ? { rootDocumentMissing: true as const }
+          : {}),
+      }
     if (value.type === 'error' && typeof value.message === 'string') {
       const replace = value.replace
       return {

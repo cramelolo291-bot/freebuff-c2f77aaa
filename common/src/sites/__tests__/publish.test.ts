@@ -295,6 +295,9 @@ test('a Sites refusal read from its message alone names the code publishSite wou
     ['variable_limit', 429, undefined],
     ['deploy_required', 409, undefined],
     ['binding_exists', 409, undefined],
+    // The server sentence a current client now passes on, which names the
+    // binding and what holds it.
+    ['binding_exists', 409, 'This environment already uses the name DB for a database. Use it rather than creating another.'],
     ['site_deleting', 409, undefined],
     ['sites_upload_rate_limited', 429, undefined],
     ['site_files_not_inline', 400, undefined],
@@ -319,6 +322,26 @@ test('a Sites refusal read from its message alone names the code publishSite wou
     expect(await refusedBy(code, status, message)).toBe(
       sitePublishReasonToken('sites', code.replace(/^sites_/, ''))!,
     )
+})
+
+test('the client passes on the server’s sentence for a taken binding name', async () => {
+  // The reason token alone proves nothing here: the old fixed sentence maps to
+  // `sites_binding_exists` too. Assert the sentence, then the token.
+  const sentence =
+    'This environment already uses the name DB for a database. Use it rather than creating another.'
+  const client = new SitesClient({
+    getToken: () => 'token',
+    originApp: 'desktop',
+    host: 'https://sites.example',
+    fetcher: async () =>
+      Response.json({ error: 'binding_exists', message: sentence }, { status: 409 }),
+    getRetryDelayMs: 0,
+  })
+  const failure = await client
+    .setPublished(SITE, 'production', true, 'request-12345')
+    .then(() => null, (e: Error) => e.message)
+  expect(failure).toBe(sentence)
+  expect(sitePublishFailureReason(failure!)).toBe('sites_binding_exists')
 })
 
 test('a failed deployment’s receipt names its cause from the sentence alone', () => {
@@ -494,6 +517,46 @@ test('a deployment still running is polled by its operation id', async () => {
     sleep: async () => {},
   })
   expect(result).toMatchObject({ type: 'done', url: 'https://done.page' })
+})
+
+// The deploy succeeds and hands over an address that answers 404 (web
+// handler.ts sets this only where nothing else can answer `/`). Carrying it on
+// the result is the only way anything downstream can say so.
+test('a deploy whose upload has no document for the root carries that on its result', async () => {
+  const deploy = async (result: Record<string, unknown>) =>
+    publishSite({
+      environment: 'preview',
+      siteId: SITE,
+      tool: async (name) => {
+        if (name === 'sites_deploy')
+          return { operation: { id: 'op', state: 'succeeded', result } }
+        if (name === 'sites_inspect')
+          return {
+            environment: { url: 'https://env.freebuff.page', bindings: [], published: true },
+            activity: { operations: [{ id: 'op', state: 'succeeded', result }] },
+          }
+        return {}
+      },
+      prepare: async () => prepared(),
+      onEvent: () => {},
+      sleep: async () => {},
+    })
+  expect(
+    await deploy({ url: 'https://done.page', rootDocumentMissing: true }),
+  ).toEqual({
+    type: 'done',
+    siteId: SITE,
+    environment: 'preview',
+    url: 'https://done.page',
+    rootDocumentMissing: true,
+  })
+  // An older server sends no such field, and the result keeps its old shape.
+  expect(await deploy({ url: 'https://done.page' })).toEqual({
+    type: 'done',
+    siteId: SITE,
+    environment: 'preview',
+    url: 'https://done.page',
+  })
 })
 
 test('Publish can finish a running deployment outside the recent activity page and still checks publication', async () => {
@@ -1224,6 +1287,46 @@ test('unsupported project diagnostics accept only known labels from VM output', 
   expect(parseSiteProjectIssue(marker + 'constructor')).toBeUndefined()
 })
 
+test('a project with nothing to publish at its root names the folder that holds the site', async () => {
+  const nested = await project({
+    'README.md': '# notes\n',
+    'web/package.json': JSON.stringify({ name: 'web', dependencies: { vite: '5' } }),
+    'web/index.html': '<h1>site</h1>',
+  })
+  await expect(prepareSiteLocally(nested)).rejects.toThrow(
+    'but web/ does: publish that folder instead',
+  )
+  const several = await project({
+    'README.md': '# notes\n',
+    'app/index.html': '<h1>app</h1>',
+    'web/package.json': JSON.stringify({ name: 'web' }),
+  })
+  await expect(prepareSiteLocally(several)).rejects.toThrow(
+    'These do: app/, web/ — publish one of them',
+  )
+  // The opening sentence is the wire token an installed Desktop passes on.
+  expect(
+    sitePublishFailureReason(
+      'Freebuff could not find a supported website in this project. Publish supports static sites, Vite apps, Next.js and Cloudflare Workers projects. This folder has no package.json and no index.html, but web/ does: publish that folder instead.',
+    ),
+  ).toBe('unsupported_project')
+}, 30_000)
+
+test('a project with nothing to publish anywhere says so without naming a folder', async () => {
+  const empty = await project({ 'README.md': '# notes\n', 'docs/notes.md': 'text\n' })
+  await expect(prepareSiteLocally(empty)).rejects.toThrow(
+    'This folder has no package.json and no index.html.',
+  )
+  // A folder name is the owner's own text: only a plain short name is echoed.
+  const odd = await project({ 'README.md': '# notes\n', 'my site!/index.html': '<h1>x</h1>' })
+  const refusal = await prepareSiteLocally(odd).then(
+    () => '',
+    (error: Error) => error.message,
+  )
+  expect(refusal).toContain('This folder has no package.json and no index.html.')
+  expect(refusal).not.toContain('publish that folder instead')
+}, 30_000)
+
 test('unsupported projects and Worker features are refused with a reason', async () => {
   await expect(
     prepareSiteLocally(await project({ 'package.json': JSON.stringify({ dependencies: { express: '4' } }) })),
@@ -1560,6 +1663,39 @@ test('only the project’s own build or startup failing is handed to the agent t
   expect(sitePublishAutoFixable({ type: 'done', siteId: SITE, environment: 'preview', url: 'https://x.page' })).toBe(false)
 })
 
+
+test('a refused custom domain keeps the server sentence that names the fix', async () => {
+  // `invalid_domain` refused 527 requests from 237 distinct owners in the week
+  // to 2026-12-23, every one `POST domains`, and the client dropped the
+  // server's sentence for one fixed line that told the two biggest causes
+  // (a root domain, another provider's domain) nothing they could act on.
+  const refusedWith = async (message?: string) => {
+    const client = new SitesClient({
+      getToken: () => 'token',
+      originApp: 'desktop',
+      host: 'https://sites.example',
+      fetcher: async () =>
+        Response.json(
+          { error: 'invalid_domain', ...(message ? { message } : {}) },
+          { status: 400 },
+        ),
+      getRetryDelayMs: 0,
+    })
+    return await client
+      .domainAction(SITE, 'production', { action: 'connect', hostname: 'example.com' }, 'request-12345')
+      .then(() => null, (e: Error) => e.message)
+  }
+  for (const sentence of [
+    'example.com is a root domain. Add a label in front of it, such as www.example.com.',
+    "github.io is another provider's domain, so Freebuff cannot serve a name under it. Connect a domain you own.",
+    'Enter the hostname on its own, such as www.example.com, with no https:// and no path.',
+  ])
+    expect(await refusedWith(sentence)).toBe(sentence)
+  // An older server sends no sentence, so the client's own one still stands.
+  expect(await refusedWith()).toBe(
+    'Enter a subdomain such as www.example.com, without a URL or path. Root domains and platform domains are not supported.',
+  )
+})
 
 test('a refusal for a missing deploy keeps the server sentence, and the funnel still reads it', async () => {
   // The server writes four sentences for `deploy_required`, each naming what

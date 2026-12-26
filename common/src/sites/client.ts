@@ -467,7 +467,12 @@ export class SitesClient {
           site_taken_down:
             data.message ??
             'This site was taken down because it breaks the Freebuff hosting rules, so it can no longer be published or deployed. If you think this is a mistake, contact support@freebuff.com.',
+          // The server names the binding, what holds it, and whether the
+          // caller already has what it asked for — which it almost always
+          // does, because an environment gets one database and one bucket.
+          // The fixed sentence is for an older server and names neither.
           binding_exists:
+            data.message ??
             'That name is already used by a database or storage binding.',
           secret_not_found: 'This variable no longer exists. Refresh the list.',
           // A 404 that names something the owner owns. Without an entry here
@@ -516,7 +521,13 @@ export class SitesClient {
           subdomain_unavailable: "That name isn't available. Choose a different domain.",
           invalid_subdomain: data.message ?? 'Use 1–63 letters, numbers or hyphens. Start and end with a letter or number. Some names are reserved.',
           production_subdomain_only: 'Switch to Production to customize your Freebuff address.',
-          invalid_domain: 'Enter a subdomain such as www.example.com, without a URL or path. Root domains and platform domains are not supported.',
+          // The server writes a sentence per cause, naming the owner's own
+          // hostname and what fixes it (a root domain needs a label in front;
+          // another provider's domain cannot be served at all). The fixed one
+          // below is for an older server and says none of that.
+          invalid_domain:
+            data.message ??
+            'Enter a subdomain such as www.example.com, without a URL or path. Root domains and platform domains are not supported.',
           // The server names the site when it is one of the owner's own.
           domain_claimed:
             data.message ??
@@ -604,6 +615,29 @@ export class SitesClient {
           sites_data_too_large:
             data.message ??
             'This page of data is larger than the 2 MB Sites reads at once, so it cannot be shown here. Read the table from your own site, or keep its large values in a storage bucket instead.',
+          // Its sibling, and the reason the one above needed an entry at all.
+          // Without this line the server's sentence is dropped for the generic
+          // 502, "Sites is temporarily unavailable. Try again shortly." — which
+          // an owner reads as their hosting being down, when only a traffic,
+          // table or storage read failed and the site is serving normally. In
+          // the seven days to 2026-12-23 that was 1,721 refusals across 127
+          // owners, 1,712 of them `GET analytics`. The server's sentence says
+          // the site is unaffected, and names the wait when the read was
+          // throttled; the fixed one is for an older server.
+          sites_data_unavailable:
+            data.message ??
+            'Freebuff could not load this page of hosting data just now. Your site is unaffected and is still serving as usual. Try again in a few minutes.',
+          // A 502 whose code already says what happened, and which had no
+          // entry here: the server's sentence was dropped for the generic 502
+          // line, "Sites is temporarily unavailable. Try again shortly." That
+          // reads as an outage when hosting in fact refused the change, or did
+          // not confirm it. The fixed sentences are for an older server.
+          cloudflare_rejected:
+            data.message ??
+            'Freebuff hosting refused this change. Open the deployment’s status to see what it was refused for.',
+          cloudflare_outcome_unknown:
+            data.message ??
+            'Freebuff hosting did not confirm this change, so it may not have been applied. Check the deployment’s status before sending it again.',
           account_suspended: 'Your account is suspended.',
           account_deleting: 'Account deletion is in progress.',
         }
